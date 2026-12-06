@@ -169,8 +169,34 @@ All commands run from the devcontainer, with the cluster already up (`make up`).
 
 Each environment is its own GCP project: dev is `project-09344e23-c1cd-49df-a40`, prod is `tutorials-demo-prod` (they're in `apps/airflow-helm/{dev,prod}/values.yaml`). Each one needs:
 
-- BigQuery and the `airflow-monorepo` Artifact Registry repository, created by the monorepo's [GCP setup](https://github.com/georgezefko/airflow-monorepo/blob/main/docs/gcp-setup.md), with images pushed by its CI.
-- Two buckets: `gs://<project>-airflow-logs` for task logs and `gs://<project>-airflow-data` for files passed between app pods. The commands are in the monorepo's [What a deployment needs](https://github.com/georgezefko/airflow-monorepo/blob/main/docs/deployment.md#what-app-pods-need-from-each-environment).
+- BigQuery and the `airflow-monorepo` Artifact Registry repository, with images pushed by CI. The CI side (Workload Identity, the `ci-dbt` and `ci-build` service accounts, the dev registry) is in the monorepo's [GCP setup](https://github.com/georgezefko/airflow-monorepo/blob/main/docs/gcp-setup.md). Prod has its own registry, and `ci-build` from the dev project pushes to it.
+- Two buckets: `gs://<project>-airflow-logs` for task logs (deleted after 30 days) and `gs://<project>-airflow-data` for files passed between app pods (deleted after 7 days).
+
+The deploy-side commands, for both projects:
+
+```bash
+DEV=project-09344e23-c1cd-49df-a40
+PROD=tutorials-demo-prod
+REGION=us-central1
+
+for P in $DEV $PROD; do
+  gcloud services enable bigquery.googleapis.com storage.googleapis.com artifactregistry.googleapis.com --project $P
+  for b in logs:30 data:7; do
+    name=${b%%:*} days=${b##*:}
+    gcloud storage buckets create gs://$P-airflow-$name --project=$P --location=US --uniform-bucket-level-access
+    echo "{\"rule\":[{\"action\":{\"type\":\"Delete\"},\"condition\":{\"age\":$days}}]}" > /tmp/lifecycle.json
+    gcloud storage buckets update gs://$P-airflow-$name --lifecycle-file=/tmp/lifecycle.json
+  done
+done
+
+# Prod registry, written to by the dev project's ci-build (images are pushed by build.yaml and promote.yaml)
+gcloud artifacts repositories create airflow-monorepo --project $PROD --location $REGION \
+  --repository-format docker --immutable-tags
+gcloud artifacts repositories add-iam-policy-binding airflow-monorepo --project $PROD --location $REGION \
+  --member serviceAccount:ci-build@$DEV.iam.gserviceaccount.com --role roles/artifactregistry.writer
+```
+
+Your own account (whose ADC the cluster uses) needs BigQuery, GCS and Artifact Registry read access in both projects; as project owner you have it.
 
 The devcontainer mounts your gcloud login from the host at `~/.config/gcloud`. That folder must exist before the devcontainer opens, or the container won't start:
 
