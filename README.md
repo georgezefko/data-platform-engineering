@@ -20,6 +20,7 @@ All services are deployed and managed by Argo CD from this repository.
 | Mage AI | Helm | Data pipeline orchestration |
 | Airbyte | Helm | EL(T) connector platform |
 | StarRocks | Helm | Real-time analytical database (CDC sink) |
+| Airflow (dev + prod) | Helm | Airflow 3, DAGs pulled from [`airflow-monorepo`](https://github.com/georgezefko/airflow-monorepo) as Git bundles |
 
 ### Architecture
 
@@ -86,6 +87,7 @@ Because the platform runs inside a DevContainer using Docker-in-Docker, services
 | PostgreSQL | `make postgres-pf` | localhost:5432 |
 | Kafka Connect | `make kafka-connect-pf` | http://localhost:8083 |
 | StarRocks | `make starrocks-pf` | MySQL: localhost:9030 / HTTP: localhost:8030 |
+| Airflow dev / prod | `make airflow-ui ENV=dev` / `ENV=prod` | http://127.0.0.1:8081 / http://localhost:8082 |
 
 Kafka itself is inspected by running a temporary debug pod inside the cluster — the tutorials cover this.
 
@@ -97,6 +99,8 @@ Kafka itself is inspected by running a temporary debug pod inside the cluster �
 | `make tf-apply` | Re-run Terraform (re-installs/upgrades Argo CD) |
 | `make argo-bootstrap` | Re-apply the app-of-apps manifest (all apps) |
 | `make argo-bootstrap APPS="postgres airflow-dev"` | Run only these apps; the others are removed with their workloads. Also works with `make up APPS=...` |
+| `make airflow-image` | Load the Airflow and app images from the values into kind |
+| `make airflow-secrets` | Create the Airflow secrets (GCP credentials, keys, analytics DB) in `develop` and `prod` |
 | `make kind-down` | Delete the KinD cluster (keeps Terraform state) |
 | `make reset` | Full tear-down: cluster + Terraform state + kubeconfig |
 
@@ -119,7 +123,8 @@ Kafka itself is inspected by running a temporary debug pod inside the cluster �
 │   ├── kafka-schema-registry/ # Kustomize — Avro schema management
 │   ├── mage-ai-helm/          # Helm — data pipeline orchestration
 │   ├── airbyte-helm/          # Helm — ELT connectors
-│   └── starrocks-helm/        # Helm — real-time analytical database
+│   ├── starrocks-helm/        # Helm — real-time analytical database
+│   └── airflow-helm/          # Helm — Airflow: common/ values + dev/ and prod/ overrides
 ├── scripts/                   # Bootstrap and port-forward helper scripts
 ├── tutorials/                 # Step-by-step guides (see below)
 └── Makefile                   # Developer workflows
@@ -164,8 +169,15 @@ Step-by-step references:
 - [Adding StarRocks as a CDC sink](tutorials/04-starrocks-cdc-sink.md)
 - [StarRocks Routine Load — CDC event log](tutorials/05-starrocks-routine-load.md)
 
-### 4. Deploying Airflow (WIP)
+### 4. CI/CD for Airflow: a team monorepo deployed with GitOps
 
-Airflow 3 in two environments (dev and prod) from the official Helm chart, with DAGs pulled at runtime from the `airflow-monorepo` repo as Git bundles.
+Airflow 3 in two environments (dev and prod) from the official Helm chart. DAGs, dbt models and apps live in a separate repo, [`airflow-monorepo`](https://github.com/georgezefko/airflow-monorepo), where several teams release independently. Airflow pulls each team's DAGs at runtime as a Git bundle: dev tracks `main`, prod pins each team to its release tag.
 
-- [Deploying Airflow on the local platform](tutorials/06-airflow-deployment.md)
+To try the full flow:
+
+1. Set up the monorepo: run it locally, then CI and release-please (steps 0–4 of [its tutorial](https://github.com/georgezefko/airflow-monorepo#tutorial)).
+2. Bring up this platform: `make up`.
+3. Deploy dev and prod: [Deploying Airflow on the local platform](tutorials/06-airflow-deployment.md).
+4. Make a change in the monorepo, release it, and promote it to prod with one line in `apps/airflow-helm/prod/values.yaml` (step 6 of the monorepo tutorial).
+
+It uses Google Cloud (BigQuery, Artifact Registry, GCS), but the warehouse and the registry are swappable: see [GCP is one choice](tutorials/06-airflow-deployment.md#gcp-is-one-choice-not-a-requirement).

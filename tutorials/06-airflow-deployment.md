@@ -1,6 +1,8 @@
-# Deploying Airflow on the Local Platform (WIP)
+# Deploying Airflow on the Local Platform
 
-> **Work in progress.** Dev deploys and runs healthy. First login, DAG runs and prod have not been verified yet. See [Status](#status) at the bottom.
+> Tested end to end on `kind`: dev and prod, DAG runs against BigQuery, and team releases promoted from dev to prod. The release scenarios are in the monorepo's [tested scenarios](https://github.com/georgezefko/airflow-monorepo/blob/main/docs/tested-scenarios.md). See [Status](#status) for what's left.
+
+This is the deploy half of a CI/CD showcase. The other half, how teams build, test and release their DAGs, is the [`airflow-monorepo` README](https://github.com/georgezefko/airflow-monorepo#tutorial). Its steps 0–4 set up CI and releases; its step 5 points back here.
 
 This tutorial adds Apache Airflow 3 to the platform as two environments, **dev** and **prod**, both deployed by Argo CD from the official Helm chart. DAGs are not stored in this repo or baked into the image: they live in a separate repo, [`airflow-monorepo`](https://github.com/georgezefko/airflow-monorepo), and Airflow pulls them at runtime as **Git DAG bundles**, one per team.
 
@@ -94,7 +96,7 @@ dagProcessor:
 
 ### Image: loaded into kind, never pulled
 
-The image is built by `airflow-monorepo` CI and pushed to Google Artifact Registry as `airflow:<airflow-version>-<git-sha>` (currently `3.3.2-ed27682`). Registry tokens last only an hour, so the cluster never pulls the image itself: it is loaded into the kind node ahead of time, and the chart uses `pullPolicy: IfNotPresent`.
+The image is built by `airflow-monorepo` CI and pushed to Google Artifact Registry as `airflow:<airflow-version>-<git-sha>` (the tag is in each env's values file). The containerised apps the DAGs run as pods (`bq-extract`, `pg-load`) are pushed to the same registry, tagged by a hash of their folder. Registry tokens last only an hour, so the cluster never pulls the image itself: it is loaded into the kind node ahead of time, and the chart uses `pullPolicy: IfNotPresent`.
 
 ### Secrets outside git
 
@@ -141,6 +143,15 @@ scheduler:
 
 While a rollout is in progress, the old pods keep crash-looping until the new ones are Ready. That's normal: judge by the newest pods.
 
+### GCP is one choice, not a requirement
+
+This setup uses Google Cloud because the dbt models run on BigQuery. Two pieces are swappable without touching the CI/CD flow:
+
+- **The warehouse.** dbt and the apps could target another database instead of BigQuery, for example StarRocks, which already runs on this platform (`make starrocks-pf`), or the platform Postgres that `pg-load` already writes to. You'd change the dbt profile and adapter in the monorepo and drop the `airflow-gcp-adc` secret.
+- **The registry.** Artifact Registry could be Docker Hub, GitHub Container Registry or any other registry. Change `images.airflow.repository` and `APPS_REGISTRY` in the values, and the push target in the monorepo's workflows. With a registry whose tokens don't expire hourly, the cluster could pull images itself with an image pull secret instead of `make airflow-image`.
+
+Remote logs and the apps' data folder use GCS buckets for the same reason; any object store Airflow supports would do.
+
 ### Image vs. bundles: what a release changes
 
 - **The image is the runtime:** Airflow, Python packages, providers. Dev and prod each pin their own tag. Every task pod uses that image.
@@ -154,6 +165,20 @@ A DAG-only release changes a team's `tracking_ref` and nothing else. A release t
 
 All commands run from the devcontainer, with the cluster already up (`make up`).
 
+### 0. GCP resources (once)
+
+Each environment is its own GCP project: dev is `project-09344e23-c1cd-49df-a40`, prod is `tutorials-demo-prod` (they're in `apps/airflow-helm/{dev,prod}/values.yaml`). Each one needs:
+
+- BigQuery, the `airflow-monorepo` Artifact Registry repository (prod has its own, pushed to by CI), and two buckets: `gs://<project>-airflow-logs` for task logs and `gs://<project>-airflow-data` for files passed between app pods.
+
+GCP is only used by the monorepo, so every GCP command, CI and deployment alike, is in its [GCP setup](https://github.com/georgezefko/airflow-monorepo/blob/main/docs/gcp-setup.md). Section 4 there creates the buckets and the prod registry.
+
+The devcontainer mounts your gcloud login from the host at `~/.config/gcloud`. That folder must exist before the devcontainer opens, or the container won't start:
+
+```bash
+mkdir -p ~/.config/gcloud
+```
+
 ### 1. Log in to Google Cloud
 
 ```bash
@@ -166,19 +191,15 @@ gcloud auth application-default login
 
 The first login lets Docker pull from Artifact Registry. The second writes the ADC file that the secrets step copies into the cluster.
 
-### 2. Load the Airflow image into kind
+### 2. Load the images into kind
 
 ```bash
 make airflow-image
 ```
 
-With no `TAG`, this loads every tag referenced in the dev and prod values files. To load one tag:
+This loads the Airflow image of each env (`repository` + `tag` in its values file) and the app images of every `tracking_ref` in the values. App tags aren't in the values: the script clones the monorepo (kept in `$TMPDIR` between runs) and runs each ref's own `teams/platform/lib/app_image.py` to compute them. Images already on the node are skipped. Re-run it after changing an image tag or a `tracking_ref`, and after a merge that changes an app.
 
-```bash
-make airflow-image TAG=3.3.2-ed27682
-```
-
-The script pulls the image, then streams it into each kind node:
+The script pulls each image, then streams it into each kind node:
 
 ```bash
 docker save "$IMAGE:$tag" | docker exec -i "$node" ctr --namespace=k8s.io images import --snapshotter=overlayfs -
@@ -192,7 +213,7 @@ docker save "$IMAGE:$tag" | docker exec -i "$node" ctr --namespace=k8s.io images
 make airflow-secrets
 ```
 
-In both `develop` and `prod`, this creates the namespace if it's missing, applies `airflow-gcp-adc` from your ADC file (re-running refreshes it), and creates `airflow-keys` only if it doesn't exist yet. Use a different ADC file with `ADC=/path/to/file.json make airflow-secrets`; give prod (its own GCP project) separate credentials with `PROD_ADC=/path/to/prod.json`.
+In both `develop` and `prod`, this creates the namespace if it's missing, applies `airflow-gcp-adc` from your ADC file (re-running refreshes it), applies `analytics-postgres` (where `pg-load` writes: the platform Postgres, database `analytics_dev` or `analytics_prod`), and creates `airflow-keys` only if it doesn't exist yet. Use a different ADC file with `ADC=/path/to/file.json make airflow-secrets`; give prod (its own GCP project) separate credentials with `PROD_ADC=/path/to/prod.json`.
 
 ### 4. Deploy through Argo CD
 
@@ -202,10 +223,10 @@ Argo CD tracks `main`, so changes only reach the cluster once they're merged. Th
 make argo-bootstrap
 ```
 
-Running everything at once (Kafka, StarRocks, Airbyte and both Airflow environments) is heavy for one kind node. To run only what Airflow dev needs:
+Running everything at once (Kafka, StarRocks, Airbyte and both Airflow environments) is heavy for one kind node. To run only what Airflow needs:
 
 ```bash
-make argo-bootstrap APPS="postgres airflow-dev"
+make argo-bootstrap APPS="postgres airflow-dev airflow-prod"
 ```
 
 `APPS` also works with `make up`, and `make argo-bootstrap` with no `APPS` brings everything back. Names match files in `argo/apps/` whose name contains them, and dependencies are not added for you: Airflow needs `postgres`. Under the hood, `scripts/argo-apps.sh` sets a `directory.include` filter on the app-of-apps. Every child Application carries the `resources-finalizer.argocd.argoproj.io` finalizer, so a removed app's workloads are deleted too. The Postgres PVC has `argocd.argoproj.io/sync-options: Delete=false`, so turning Postgres off keeps its data.
@@ -240,6 +261,22 @@ pkill -f "port-forward svc/airflow-api-server"
 
 If something else owns the port, `lsof -i :8081` shows what.
 
+### 6. Check it
+
+Both UIs list the `platform`, `sales` and `marketing` DAGs. Every DAG has a version tag: `main` in dev, the team's release (for example `v1.4.0`) in prod.
+
+---
+
+## Promoting a team release
+
+When a team merges its release PR in `airflow-monorepo` (say `sales-v1.5.0`), promote it with one line in `apps/airflow-helm/prod/values.yaml`:
+
+```yaml
+kwargs: {repo_url: "...", tracking_ref: sales-v1.5.0, subdir: teams/sales/dags}   # was sales-v1.4.0
+```
+
+Push to `main`, then run `make airflow-image` so the release's app images are on the node. After Argo syncs, prod's sales DAGs show `v1.5.0`; the other teams don't move. Rolling back would be the same line, pointing at the older tag (not tested yet, see [Status](#status)).
+
 ---
 
 ## Shipping a new image
@@ -256,15 +293,13 @@ If something else owns the port, `lsof -i :8081` shows what.
 Done:
 - [x] Argo apps for dev and prod, shared and per-env values
 - [x] Metadata databases created by a Job in the Postgres app (plain resource, not a hook)
-- [x] Image loading into kind (`make airflow-image`, with the multi-arch fix)
-- [x] Secrets for GCP credentials and Airflow keys (`make airflow-secrets`)
-- [x] Merged to `main`; `airflow-dev` syncs and all pods are healthy
-- [x] Probes and API workers sized for a shared kind node
+- [x] Image loading into kind (`make airflow-image`), including app images per `tracking_ref`
+- [x] Secrets for GCP credentials, Airflow keys and the analytics database (`make airflow-secrets`)
+- [x] Probes, API workers and DAG parsing sized for a shared kind node
 - [x] `APPS=` to run only some apps
+- [x] dev and prod healthy, DAG bundles visible, DAGs run end to end against BigQuery
+- [x] Team releases promoted to prod by `tracking_ref`
 
 Not done yet:
-- [ ] First login and DAG bundles visible in the UI
-- [ ] Run a DAG end to end against BigQuery
-- [ ] Bring up `airflow-prod` and confirm it's healthy
+- [ ] Rollback in prod
 - [ ] Confirm the migration hook doesn't race the database Job on a fresh cluster
-- [ ] Check CPU use once stable; tune DAG parsing if the DAG processor dominates
